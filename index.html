@@ -4,6 +4,11 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Aging Well Workshop — Speaker Assignments</title>
+
+<!-- Firebase (compat SDK so the rest of the script can stay as-is) -->
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore-compat.js"></script>
+
 <style>
 @import url('https://fonts.googleapis.com/css2?family=DM+Serif+Display:ital@0;1&family=Inter:wght@300;400;500;600&display=swap');
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0;}
@@ -49,6 +54,12 @@ body{font-family:'Inter',sans-serif;background:var(--paper);color:var(--ink);min
 .btn-gold:hover{background:var(--gold-mid);}
 .btn-ghost{background:transparent;color:#8BAFD4;border-color:#2B4A6A;}
 .btn-ghost:hover{color:var(--white);border-color:#4A7AAA;}
+
+/* SYNC INDICATOR */
+.sync-dot{width:8px;height:8px;border-radius:50%;background:#4FD880;box-shadow:0 0 6px rgba(79,216,128,.6);}
+.sync-dot.offline{background:#E8A820;box-shadow:0 0 6px rgba(232,168,32,.6);}
+.sync-dot.error{background:#D14040;box-shadow:0 0 6px rgba(209,64,64,.6);}
+.sync-label{font-size:11px;color:#8BAFD4;display:flex;align-items:center;gap:6px;}
 
 /* STATS */
 .stats-bar{background:var(--navy);padding:12px 40px;display:flex;gap:28px;flex-wrap:wrap;border-bottom:1px solid #243E5C;}
@@ -255,6 +266,7 @@ body{font-family:'Inter',sans-serif;background:var(--paper);color:var(--ink);min
     <button class="logo-remove" id="logoRemove" onclick="removeLogo(event)" title="Remove logo">✕</button>
   </div>
   <div class="header-actions">
+    <span class="sync-label" id="syncLabel"><span class="sync-dot" id="syncDot"></span>Live</span>
     <button class="btn btn-ghost" onclick="expandAll()">Expand all</button>
     <button class="btn btn-ghost" onclick="collapseAll()">Collapse all</button>
     <button class="btn btn-gold" onclick="exportData()">⬇ Export</button>
@@ -300,6 +312,33 @@ body{font-family:'Inter',sans-serif;background:var(--paper);color:var(--ink);min
 <div class="toast" id="toast"></div>
 
 <script>
+// ─── FIREBASE WIRING ──────────────────────────────────────
+const firebaseConfig = {
+  apiKey: "AIzaSyCqfGGRrPko4_cSvWDnCpUPfd5U1CVUBUY",
+  authDomain: "aging-well-workshop.firebaseapp.com",
+  projectId: "aging-well-workshop",
+  storageBucket: "aging-well-workshop.firebasestorage.app",
+  messagingSenderId: "1064488013023",
+  appId: "1:1064488013023:web:816825dead75020cc82d6a"
+};
+firebase.initializeApp(firebaseConfig);
+const fbDb = firebase.firestore();
+const STATE_DOC = fbDb.collection("workshops").doc("aging-well");
+
+let isApplyingRemoteUpdate = false;
+let saveTimer = null;
+
+function setSyncStatus(kind, label){
+  const dot = document.getElementById('syncDot');
+  const lbl = document.getElementById('syncLabel');
+  if(!dot || !lbl) return;
+  dot.classList.remove('offline','error');
+  if(kind === 'offline') dot.classList.add('offline');
+  if(kind === 'error') dot.classList.add('error');
+  lbl.lastChild.textContent = label;
+}
+
+// ─── STATE ─────────────────────────────────────────────────
 const KEY = 'agingwell_v2';
 
 const DATES = ['Wed, Aug 26','Wed, Sep 2','Wed, Sep 9','Wed, Sep 16','Wed, Sep 23','Wed, Sep 30','Wed, Oct 7','Wed, Oct 14','Wed, Oct 21','Wed, Oct 28','Wed, Nov 4','Wed, Nov 11'];
@@ -380,7 +419,27 @@ function loadState(){
   try{const r=localStorage.getItem(KEY);if(r)return JSON.parse(r);}catch(e){}
   return JSON.parse(JSON.stringify(DEFAULT));
 }
-function save(){localStorage.setItem(KEY,JSON.stringify(state));}
+
+// save() now writes to Firestore (debounced) AND localStorage (offline cache)
+function save(){
+  localStorage.setItem(KEY,JSON.stringify(state));
+  if(isApplyingRemoteUpdate) return;
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(()=>{
+    STATE_DOC.set({
+      state: state,
+      logo: localStorage.getItem(LOGO_KEY) || '',
+      updatedAt: Date.now()
+    }).then(()=>{
+      setSyncStatus('ok','Live');
+    }).catch(err=>{
+      console.error('Firestore save failed:', err);
+      setSyncStatus('error','Sync error');
+      toast('Sync failed — check connection');
+    });
+  }, 400);
+}
+
 function esc(s){return(s||'').replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');}
 
 // ─── RENDER ───────────────────────────────────────────────
@@ -725,6 +784,7 @@ function uploadLogo(e){
     const src=ev.target.result;
     localStorage.setItem(LOGO_KEY,src);
     showLogo(src);
+    save(); // push logo to Firestore too
   };
   reader.readAsDataURL(file);
 }
@@ -738,16 +798,63 @@ function showLogo(src){
   document.getElementById('logoInput').value='';
 }
 function removeLogo(e){
-  e.stopPropagation();
+  if(e) e.stopPropagation();
   localStorage.removeItem(LOGO_KEY);
   const img=document.getElementById('logoImg');
   img.src='';img.style.display='none';
   document.getElementById('logoLabel').style.display='block';
   document.getElementById('logoRemove').style.display='none';
+  save();
 }
 (function initLogo(){const s=localStorage.getItem(LOGO_KEY);if(s)showLogo(s);})();
 
 render();
+
+// ─── FIRESTORE LIVE SYNC ──────────────────────────────────
+// Listens for changes from other devices and updates this view in real time.
+STATE_DOC.onSnapshot(snap => {
+  if(!snap.exists){
+    // First-ever load — push our local default to Firestore so other devices can join in
+    save();
+    setSyncStatus('ok','Live');
+    return;
+  }
+  const data = snap.data();
+  if(!data || !data.state) return;
+
+  // Don't disrupt a user who's currently typing in a field
+  const active = document.activeElement;
+  const isEditing = active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+
+  isApplyingRemoteUpdate = true;
+  state = data.state;
+  localStorage.setItem(KEY, JSON.stringify(state));
+  if(data.logo){
+    localStorage.setItem(LOGO_KEY, data.logo);
+    showLogo(data.logo);
+  } else {
+    // Don't auto-remove the logo on every snapshot — only if the server explicitly cleared it
+    if(data.logo === ''){
+      localStorage.removeItem(LOGO_KEY);
+      const img=document.getElementById('logoImg');
+      if(img){img.src='';img.style.display='none';}
+      const lbl=document.getElementById('logoLabel');if(lbl)lbl.style.display='block';
+      const rm=document.getElementById('logoRemove');if(rm)rm.style.display='none';
+    }
+  }
+  isApplyingRemoteUpdate = false;
+
+  setSyncStatus('ok','Live');
+  if(!isEditing) render();
+}, err => {
+  console.error('Firestore listener error:', err);
+  setSyncStatus('error','Sync error');
+});
+
+// Show offline state when the network drops
+window.addEventListener('offline', ()=>setSyncStatus('offline','Offline'));
+window.addEventListener('online', ()=>setSyncStatus('ok','Live'));
+if(!navigator.onLine) setSyncStatus('offline','Offline');
 </script>
 </body>
 </html>
